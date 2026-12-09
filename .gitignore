@@ -1,9 +1,17 @@
 # Ignorar entorno virtual
 venv/
+.venv/
 
 # Ignorar cachés de Python
 __pycache__/
+*.pyc
+.pytest_cache/
 
 # Ignorar variables de entorno
 .env
+.env.local
+!.env.example
+
+# Ignorar basura del sistema
+.DS_Store
 

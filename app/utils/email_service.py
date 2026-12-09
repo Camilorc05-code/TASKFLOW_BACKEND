@@ -1,5 +1,8 @@
 import os
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()
 
 BREVO_API_KEY = os.getenv("BREVO_API_KEY")
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL")
@@ -15,6 +18,10 @@ def send_email(
     subject: str,
     html: str
 ) -> bool:
+    if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
+        print("[Brevo] ⚠️ BREVO_API_KEY o BREVO_SENDER_EMAIL no configurados; email omitido")
+        return False
+
     try:
         response = requests.post(
             "https://api.brevo.com/v3/smtp/email",

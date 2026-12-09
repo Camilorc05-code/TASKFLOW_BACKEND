@@ -72,15 +72,26 @@ pip install -r requirements.txt
 Crear un archivo `.env` (ver `.env.example`):
 
 ```env
-DATABASE_URL=postgresql://postgres.PROJECT_REF:PASSWORD@aws-0-us-west-2.pooler.supabase.com:6543/postgres
-SECRET_KEY=supersecretkey
+# Supabase: para migraciones usá el connection string directo o el
+# Session pooler (puerto 5432). El transaction pooler (6543) puede fallar con DDL.
+DATABASE_URL=postgresql://postgres.PROJECT_REF:PASSWORD@aws-0-us-west-2.pooler.supabase.com:5432/postgres
+
+SECRET_KEY=genera_una_clave_larga_y_aleatoria
 ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=60
+
 BREVO_API_KEY=your_brevo_api_key
 BREVO_SENDER_EMAIL=your_email@example.com
 BREVO_SENDER_NAME=TaskFlow
 APP_URL=https://taskflow-frontend-taupe.vercel.app
+
+# Opcional
+# ALLOWED_ORIGINS=https://midominio.com
+# RESET_TOKEN_EXPIRE_MINUTES=60
+# RESET_TOKEN_IN_RESPONSE=false
 ```
+
+> Generar `SECRET_KEY`: `python -c "import secrets; print(secrets.token_hex(32))"`
 
 ---
 
@@ -104,10 +115,29 @@ docker-compose up --build
 
 # Migraciones
 
+Al desplegar, las migraciones deben aplicarse antes de arrancar la API.
+El `Dockerfile` ya ejecuta `alembic upgrade head` automáticamente.
+
 ```bash
 alembic revision --autogenerate -m "mensaje"
 alembic upgrade head
 ```
+
+---
+
+# Health check
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+* `200 {"status":"ok","database":"ok"}` → API y base de datos funcionando.
+* `503 {"status":"error","database":"unavailable"}` → la API está viva pero **no puede
+  conectarse a PostgreSQL**. Revisá `DATABASE_URL`, que el proyecto de Supabase
+  no esté pausado/eliminado, y que las migraciones se hayan aplicado.
+
+Si `/register` o `/login` devuelven `500 Internal Server Error`, casi siempre es
+la base de datos (URL inválida, proyecto pausado o tablas inexistentes), no el código.
 
 ---
 

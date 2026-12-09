@@ -15,6 +15,7 @@ class SprintUpdate(BaseModel):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     status: Optional[str] = None
+    team_id: Optional[int] = None
 
 class SprintOut(BaseModel):
     id: int
@@ -38,6 +39,7 @@ class BacklogItemCreate(BaseModel):
     assignee_id: Optional[int] = None
     labels: Optional[str] = None
     item_type: Optional[str] = "story"
+    status: Optional[str] = "backlog"
 
 class BacklogItemUpdate(BaseModel):
     title: Optional[str] = None

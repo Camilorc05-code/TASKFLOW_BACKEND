@@ -14,6 +14,16 @@ class Task(Base):
     due_date = Column(Date, nullable=True)
 
     team_id = Column(Integer, ForeignKey("teams.id"), nullable=True)
+    project_id = Column(
+        Integer,
+        ForeignKey("team_projects.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    assigned_to = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     owner_id = Column(Integer, ForeignKey("users.id"))
 
     team = relationship("Team", back_populates="tasks")

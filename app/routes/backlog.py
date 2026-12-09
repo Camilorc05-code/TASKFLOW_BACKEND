@@ -46,7 +46,10 @@ def get_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    sprint = db.query(Sprint).filter(Sprint.id == sprint_id).first()
+    sprint = db.query(Sprint).filter(
+        Sprint.id == sprint_id,
+        Sprint.owner_id == current_user.id
+    ).first()
     if not sprint:
         raise HTTPException(404, "Sprint not found")
     return sprint
@@ -106,7 +109,7 @@ def list_items(
 ):
     q = db.query(BacklogItem).filter(BacklogItem.owner_id == current_user.id)
     if unassigned_sprint:
-        q = q.filter(BacklogItem.sprint_id == None)
+        q = q.filter(BacklogItem.sprint_id.is_(None))
     elif sprint_id is not None:
         q = q.filter(BacklogItem.sprint_id == sprint_id)
     if team_id:
@@ -120,7 +123,10 @@ def get_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(BacklogItem).filter(BacklogItem.id == item_id).first()
+    item = db.query(BacklogItem).filter(
+        BacklogItem.id == item_id,
+        BacklogItem.owner_id == current_user.id
+    ).first()
     if not item:
         raise HTTPException(404, "Item not found")
     return item
@@ -230,7 +236,10 @@ def get_calendar_events(
 
     backlog_events = []
     for s in sprints:
-        items = db.query(BacklogItem).filter(BacklogItem.sprint_id == s.id).all()
+        items = db.query(BacklogItem).filter(
+            BacklogItem.sprint_id == s.id,
+            BacklogItem.owner_id == current_user.id,
+        ).all()
         for item in items:
             backlog_events.append({
                 "id":           f"backlog-{item.id}",

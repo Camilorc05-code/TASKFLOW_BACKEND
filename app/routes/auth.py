@@ -3,6 +3,7 @@ import secrets
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,19 +27,29 @@ RESET_TOKEN_EXPIRE_MINUTES = int(os.getenv("RESET_TOKEN_EXPIRE_MINUTES", "60"))
 RESET_TOKEN_IN_RESPONSE = os.getenv("RESET_TOKEN_IN_RESPONSE", "false").lower() == "true"
 
 
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def _find_user_by_email(db: Session, email: str):
+    return db.query(User).filter(func.lower(User.email) == _normalize_email(email)).first()
+
+
 @router.post("/register")
 def register(user: UserCreate, db: Session = Depends(get_db)):
+    email = _normalize_email(user.email)
+    username = user.username.strip()
 
-    if db.query(User).filter(User.email == user.email).first():
+    if _find_user_by_email(db, email):
         raise HTTPException(400, "Email already registered")
 
-    if db.query(User).filter(User.username == user.username).first():
+    if db.query(User).filter(func.lower(User.username) == username.lower()).first():
         raise HTTPException(400, "Username already taken")
 
     new_user = User(
-        username=user.username,
-        email=user.email,
-        password=hash_password(user.password)
+        username=username,
+        email=email,
+        password=hash_password(user.password),
     )
 
     db.add(new_user)
@@ -57,21 +68,9 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
 
 @router.post("/login")
 def login(user: UserLogin, db: Session = Depends(get_db)):
+    db_user = _find_user_by_email(db, user.email)
 
-    db_user = db.query(User).filter(
-        User.email == user.email
-    ).first()
-
-    if not db_user:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials"
-        )
-
-    if not verify_password(
-        user.password,
-        db_user.password
-    ):
+    if not db_user or not verify_password(user.password, db_user.password):
         raise HTTPException(
             status_code=401,
             detail="Invalid credentials"
@@ -79,7 +78,8 @@ def login(user: UserLogin, db: Session = Depends(get_db)):
 
     access_token = create_access_token(
         data={
-            "sub": db_user.email
+            "sub": db_user.email,
+            "uid": db_user.id,
         }
     )
 
@@ -100,24 +100,19 @@ def change_password(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if not verify_password(
-        data.current_password,
-        current_user.password
-    ):
+    if not verify_password(data.current_password, current_user.password):
         raise HTTPException(
             status_code=400,
             detail="Current password is incorrect"
         )
 
-    if len(data.new_password) < 6:
-        raise HTTPException(
-            status_code=400,
-            detail="Password must be at least 6 characters"
-        )
+    current_user.password = hash_password(data.new_password)
 
-    current_user.password = hash_password(
-        data.new_password
-    )
+    # Los enlaces de recuperación pendientes dejan de ser válidos.
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == current_user.id,
+        PasswordResetToken.used == 0,
+    ).update({"used": 1})
 
     db.commit()
 
@@ -128,7 +123,7 @@ def change_password(
 
 @router.post("/reset-password/request", status_code=200)
 def request_password_reset(data: PasswordResetRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == data.email).first()
+    user = _find_user_by_email(db, data.email)
 
     # No revelamos si el email existe o no.
     response = {"message": "If that email exists, a reset link was sent"}
@@ -185,12 +180,6 @@ def confirm_password_reset(
                 detail="Reset token has expired"
             )
 
-    if len(data.new_password) < 6:
-        raise HTTPException(
-            status_code=400,
-            detail="Password must be at least 6 characters"
-        )
-
     user = db.query(User).filter(
         User.id == reset.user_id
     ).first()
@@ -201,10 +190,7 @@ def confirm_password_reset(
             detail="Invalid or expired reset token"
         )
 
-    user.password = hash_password(
-        data.new_password
-    )
-
+    user.password = hash_password(data.new_password)
     reset.used = 1
 
     db.commit()
@@ -220,11 +206,13 @@ def update_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    username = data.username.strip() if data.username else None
+    email = _normalize_email(data.email) if data.email else None
 
     # verificar username duplicado
-    if data.username and data.username != current_user.username:
+    if username and username.lower() != current_user.username.lower():
         existing_username = db.query(User).filter(
-            User.username == data.username
+            func.lower(User.username) == username.lower()
         ).first()
 
         if existing_username:
@@ -233,13 +221,11 @@ def update_profile(
                 detail="Username already exists"
             )
 
-        current_user.username = data.username
+        current_user.username = username
 
     # verificar email duplicado
-    if data.email and data.email != current_user.email:
-        existing_email = db.query(User).filter(
-            User.email == data.email
-        ).first()
+    if email and email != _normalize_email(current_user.email or ""):
+        existing_email = _find_user_by_email(db, email)
 
         if existing_email:
             raise HTTPException(
@@ -247,7 +233,7 @@ def update_profile(
                 detail="Email already exists"
             )
 
-        current_user.email = data.email
+        current_user.email = email
 
     try:
         db.commit()
@@ -257,8 +243,16 @@ def update_profile(
 
     db.refresh(current_user)
 
+    # Se emite un token nuevo: si el email cambió, el token anterior (que
+    # llevaba el email como `sub`) dejaría de ser válido.
+    access_token = create_access_token(
+        data={"sub": current_user.email, "uid": current_user.id}
+    )
+
     return {
         "message": "Profile updated successfully",
+        "access_token": access_token,
+        "token_type": "bearer",
         "user": {
             "id": current_user.id,
             "username": current_user.username,

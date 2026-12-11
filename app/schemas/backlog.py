@@ -1,21 +1,29 @@
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+from typing import Literal, Optional
 from datetime import date
 
+SprintStatus = Literal["planning", "active", "completed"]
+ItemPriority = Literal["low", "medium", "high"]
+ItemType = Literal["story", "bug", "task", "epic"]
+ItemStatus = Literal["backlog", "todo", "in_progress", "done"]
+
+
 class SprintCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=120)
     goal: Optional[str] = None
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     team_id: Optional[int] = None
 
+
 class SprintUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     goal: Optional[str] = None
     start_date: Optional[date] = None
     end_date: Optional[date] = None
-    status: Optional[str] = None
+    status: Optional[SprintStatus] = None
     team_id: Optional[int] = None
+
 
 class SprintOut(BaseModel):
     id: int
@@ -26,31 +34,36 @@ class SprintOut(BaseModel):
     status: str
     team_id: Optional[int] = None
     owner_id: int
+
     class Config:
         from_attributes = True
 
+
 class BacklogItemCreate(BaseModel):
-    title: str
+    title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = None
-    priority: Optional[str] = "medium"
-    story_points: Optional[int] = None
+    priority: ItemPriority = "medium"
+    story_points: Optional[int] = Field(default=None, ge=0, le=100)
     sprint_id: Optional[int] = None
     team_id: Optional[int] = None
     assignee_id: Optional[int] = None
     labels: Optional[str] = None
-    item_type: Optional[str] = "story"
-    status: Optional[str] = "backlog"
+    item_type: ItemType = "story"
+    status: ItemStatus = "backlog"
+
 
 class BacklogItemUpdate(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = None
-    priority: Optional[str] = None
-    story_points: Optional[int] = None
+    priority: Optional[ItemPriority] = None
+    story_points: Optional[int] = Field(default=None, ge=0, le=100)
     sprint_id: Optional[int] = None
+    team_id: Optional[int] = None
     assignee_id: Optional[int] = None
     labels: Optional[str] = None
-    item_type: Optional[str] = None
-    status: Optional[str] = None
+    item_type: Optional[ItemType] = None
+    status: Optional[ItemStatus] = None
+
 
 class BacklogItemOut(BaseModel):
     id: int
@@ -65,8 +78,10 @@ class BacklogItemOut(BaseModel):
     item_type: str
     status: str
     owner_id: int
+
     class Config:
         from_attributes = True
+
 
 class MoveToSprintRequest(BaseModel):
     sprint_id: Optional[int] = None

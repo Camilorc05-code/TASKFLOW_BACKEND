@@ -1,6 +1,7 @@
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import SECRET_KEY, ALGORITHM
@@ -29,12 +30,21 @@ def get_current_user(
             algorithms=[ALGORITHM]
         )
         email = payload.get("sub")
-        if email is None:
+        user_id = payload.get("uid")
+        if not email and user_id is None:
             raise credentials_exception
     except JWTError:
         raise credentials_exception
 
-    user = db.query(User).filter(User.email == email).first()
+    # Los tokens nuevos guardan el id del usuario, así el email se puede
+    # cambiar sin invalidar la sesión. Los tokens viejos solo traen el email.
+    if user_id is not None:
+        user = db.query(User).filter(User.id == user_id).first()
+    else:
+        user = db.query(User).filter(
+            func.lower(User.email) == str(email).strip().lower()
+        ).first()
+
     if user is None:
         raise credentials_exception
 

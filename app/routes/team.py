@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List
 import secrets
@@ -6,8 +7,10 @@ import secrets
 from app.db.dependencies import get_db
 from app.auth.dependencies import get_current_user
 from app.models.user import User
+from app.models.task import Task
 from app.models.team_member import Team
 from app.models.team_member import TeamMember, TeamInvite, TeamProject
+from app.models.backlog import BacklogItem
 from app.schemas.team import (
     TeamCreate, TeamOut, TeamMemberOut,
     TeamInviteRequest, TeamInviteOut,
@@ -82,6 +85,12 @@ def delete_team(
 ):
     team = _get_team_or_404(db, team_id)
     _assert_owner(team, current_user)
+
+    # Las tareas del equipo sobreviven al borrado, pero quedan sin equipo/proyecto.
+    db.query(Task).filter(Task.team_id == team_id).update(
+        {"team_id": None, "project_id": None},
+        synchronize_session=False,
+    )
     db.query(TeamMember).filter(TeamMember.team_id == team_id).delete()
     db.query(TeamInvite).filter(TeamInvite.team_id == team_id).delete()
     db.query(TeamProject).filter(TeamProject.team_id == team_id).delete()
@@ -95,6 +104,7 @@ def list_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _get_team_or_404(db, team_id)
     _assert_member(db, team_id, current_user.id)
     rows = (
         db.query(TeamMember, User)
@@ -125,6 +135,15 @@ def remove_member(
         TeamMember.user_id == user_id,
     ).first()
     if m:
+        # Lo que tenía asignado en este equipo queda sin asignar.
+        db.query(Task).filter(
+            Task.team_id == team_id,
+            Task.assigned_to == user_id,
+        ).update({"assigned_to": None}, synchronize_session=False)
+        db.query(BacklogItem).filter(
+            BacklogItem.team_id == team_id,
+            BacklogItem.assignee_id == user_id,
+        ).update({"assignee_id": None}, synchronize_session=False)
         db.delete(m)
         db.commit()
 
@@ -139,8 +158,10 @@ def invite_member(
     team = _get_team_or_404(db, team_id)
     _assert_owner(team, current_user)
 
+    email = data.email.strip().lower()
+
     # Si el email ya es miembro del equipo, rechazar
-    existing_user = db.query(User).filter(User.email == data.email).first()
+    existing_user = db.query(User).filter(func.lower(User.email) == email).first()
     if existing_user:
         already = db.query(TeamMember).filter(
             TeamMember.team_id == team_id,
@@ -152,27 +173,27 @@ def invite_member(
     # Cancelar invitaciones pendientes anteriores para este email
     db.query(TeamInvite).filter(
         TeamInvite.team_id  == team_id,
-        TeamInvite.email    == data.email,
+        func.lower(TeamInvite.email) == email,
         TeamInvite.accepted == 0,
-    ).update({"accepted": 2})
+    ).update({"accepted": 2}, synchronize_session=False)
     db.commit()
 
     # Crear nueva invitación
     token  = secrets.token_urlsafe(32)
-    invite = TeamInvite(team_id=team_id, email=data.email, token=token)
+    invite = TeamInvite(team_id=team_id, email=email, token=token)
     db.add(invite)
     db.commit()
 
     # Enviar email con Resend (no bloquea aunque falle)
     email_sent = send_team_invite_email(
-        to_email     = data.email,
+        to_email     = email,
         team_name    = team.name,
         invite_token = token,
         inviter_name = current_user.username,
     )
 
     return {
-        "message":        f"Invitation sent to {data.email}",
+        "message":        f"Invitation sent to {email}",
         "email_sent":     email_sent,
         "invite_token":   token,           
         "needs_register": existing_user is None,
@@ -226,9 +247,8 @@ def accept_invite(
     if not invite:
         raise HTTPException(400, "Invalid or already used invite token")
 
-    # Validar que el email coincide si el usuario ya existía al crear el invite
-    original_user = db.query(User).filter(User.email == invite.email).first()
-    if original_user and original_user.id != current_user.id:
+    # La invitación solo puede aceptarla la persona con ese email.
+    if (current_user.email or "").strip().lower() != (invite.email or "").strip().lower():
         raise HTTPException(403, "This invite was sent to a different email address")
 
     existing = db.query(TeamMember).filter(

@@ -1,4 +1,5 @@
 import os
+from html import escape
 import requests
 from dotenv import load_dotenv
 
@@ -71,6 +72,8 @@ def send_team_invite_email(
     accept_url = (
         f"{APP_URL}/invite/accept?token={invite_token}"
     )
+    safe_team_name = escape(team_name)
+    safe_inviter_name = escape(inviter_name)
 
     html = f"""
     <div style="font-family:Arial,sans-serif;padding:40px;background:#f5f5f5">
@@ -79,12 +82,12 @@ def send_team_invite_email(
 
             <h1>⚡ TaskFlow</h1>
 
-            <h2>You've been invited to join {team_name}</h2>
+            <h2>You've been invited to join {safe_team_name}</h2>
 
             <p>
-                <strong>{inviter_name}</strong>
+                <strong>{safe_inviter_name}</strong>
                 invited you to collaborate in
-                <strong>{team_name}</strong>.
+                <strong>{safe_team_name}</strong>.
             </p>
 
             <p>
@@ -132,6 +135,7 @@ def send_password_reset_email(
     reset_url = (
         f"{APP_URL}/reset-password?token={reset_token}"
     )
+    safe_username = escape(username)
 
     html = f"""
     <div style="font-family:Arial,sans-serif;padding:40px;background:#f5f5f5">
@@ -143,7 +147,7 @@ def send_password_reset_email(
             <h2>Password Reset</h2>
 
             <p>
-                Hello <strong>{username}</strong>,
+                Hello <strong>{safe_username}</strong>,
             </p>
 
             <p>

@@ -1,26 +1,33 @@
-from typing import Optional
-from pydantic import BaseModel
+from typing import Literal, Optional
 from datetime import date
 
+from pydantic import BaseModel, Field
+
+TaskStatus = Literal["todo", "in_progress", "done"]
+TaskPriority = Literal["low", "medium", "high"]
+
+
 class TaskCreate(BaseModel):
-    title: str
+    title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = None
-    status: Optional[str] = "todo"
-    priority: Optional[str] = "medium"
+    status: TaskStatus = "todo"
+    priority: TaskPriority = "medium"
     team_id: Optional[int] = None
     project_id: Optional[int] = None
     assigned_to: Optional[int] = None
     due_date: Optional[date] = None
 
+
 class TaskUpdate(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = None
-    status: Optional[str] = None
-    priority: Optional[str] = None
+    status: Optional[TaskStatus] = None
+    priority: Optional[TaskPriority] = None
     team_id: Optional[int] = None
     project_id: Optional[int] = None
     assigned_to: Optional[int] = None
     due_date: Optional[date] = None
+
 
 class TaskOut(BaseModel):
     id: int
@@ -33,6 +40,6 @@ class TaskOut(BaseModel):
     assigned_to: Optional[int] = None
     owner_id: int
     due_date: Optional[date] = None
+
     class Config:
         from_attributes = True
-

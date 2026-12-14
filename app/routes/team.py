@@ -2,7 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List
+import os
 import secrets
+from datetime import datetime, timedelta
 
 from app.db.dependencies import get_db
 from app.auth.dependencies import get_current_user
@@ -176,28 +178,27 @@ def invite_member(
         func.lower(TeamInvite.email) == email,
         TeamInvite.accepted == 0,
     ).update({"accepted": 2}, synchronize_session=False)
-    db.commit()
 
     # Crear nueva invitación
-    token  = secrets.token_urlsafe(32)
+    token = secrets.token_urlsafe(32)
     invite = TeamInvite(team_id=team_id, email=email, token=token)
     db.add(invite)
     db.commit()
 
-    # Enviar email con Resend (no bloquea aunque falle)
+    # Enviar email (no bloquea aunque falle)
     email_sent = send_team_invite_email(
-        to_email     = email,
-        team_name    = team.name,
-        invite_token = token,
-        inviter_name = current_user.username,
+        to_email=email,
+        team_name=team.name,
+        invite_token=token,
+        inviter_name=current_user.username,
     )
 
+    # No se devuelve el token en la respuesta: el enlace viaja solo por email.
     return {
-        "message":        f"Invitation sent to {email}",
-        "email_sent":     email_sent,
-        "invite_token":   token,           
+        "message": f"Invitation sent to {email}",
+        "email_sent": email_sent,
         "needs_register": existing_user is None,
-        "team_name":      team.name,
+        "team_name": team.name,
     }
 
 
@@ -234,6 +235,15 @@ def cancel_invite(
     db.commit()
 
 
+INVITE_TOKEN_EXPIRE_HOURS = int(os.getenv("INVITE_TOKEN_EXPIRE_HOURS", "72"))
+
+
+def _invite_is_expired(invite: TeamInvite) -> bool:
+    if not invite.created_at:
+        return False
+    return (datetime.utcnow() - invite.created_at) > timedelta(hours=INVITE_TOKEN_EXPIRE_HOURS)
+
+
 @router.post("/invites/accept", status_code=200)
 def accept_invite(
     token: str,
@@ -241,11 +251,16 @@ def accept_invite(
     current_user: User = Depends(get_current_user),
 ):
     invite = db.query(TeamInvite).filter(
-        TeamInvite.token    == token,
+        TeamInvite.token == token,
         TeamInvite.accepted == 0,
     ).first()
     if not invite:
-        raise HTTPException(400, "Invalid or already used invite token")
+        raise HTTPException(400, "Invalid, expired, or already used invite token")
+
+    if _invite_is_expired(invite):
+        invite.accepted = 2
+        db.commit()
+        raise HTTPException(400, "Invite token has expired")
 
     # La invitación solo puede aceptarla la persona con ese email.
     if (current_user.email or "").strip().lower() != (invite.email or "").strip().lower():
@@ -256,6 +271,8 @@ def accept_invite(
         TeamMember.user_id == current_user.id,
     ).first()
     if existing:
+        invite.accepted = 1
+        db.commit()
         raise HTTPException(400, "You are already a member of this team")
 
     db.add(TeamMember(team_id=invite.team_id, user_id=current_user.id, role="member"))

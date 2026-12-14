@@ -20,7 +20,7 @@ def send_email(
     html: str
 ) -> bool:
     if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
-        print("[Brevo] ⚠️ BREVO_API_KEY o BREVO_SENDER_EMAIL no configurados; email omitido")
+        print("[Brevo] Email service not configured; email omitted")
         return False
 
     try:
@@ -48,17 +48,15 @@ def send_email(
         )
 
         if response.status_code in [200, 201]:
-            print(f"[Brevo] ✅ Email enviado a {to_email}")
+            print("[Brevo] Email sent")
             return True
 
-        print(
-            f"[Brevo] ❌ Error {response.status_code}: "
-            f"{response.text}"
-        )
+        # No registrar el cuerpo de respuesta: puede contener datos sensibles.
+        print(f"[Brevo] Email send failed with status {response.status_code}")
         return False
 
-    except Exception as e:
-        print(f"[Brevo] ❌ Exception: {e}")
+    except Exception:
+        print("[Brevo] Email send failed due to a network/service error")
         return False
 
 

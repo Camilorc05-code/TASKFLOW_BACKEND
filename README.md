@@ -111,6 +111,11 @@ http://127.0.0.1:8000/docs
 docker-compose up --build
 ```
 
+- El backend espera a que PostgreSQL esté saludable (`depends_on` + `healthcheck`).
+- Antes de iniciar Uvicorn se ejecutan `alembic upgrade head` con reintentos.
+- Si las migraciones fallan tras los reintentos, el contenedor termina con error (no arranca la API con esquema inválido).
+- Definí secretos/URLs en `.env` (ver `.env.example`). `docker-compose` no hardcodea credenciales reales.
+
 ---
 
 # Migraciones

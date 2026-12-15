@@ -172,15 +172,23 @@ def confirm_password_reset(
             detail="Invalid or expired reset token"
         )
 
-    if reset.created_at:
-        age = datetime.utcnow() - reset.created_at
-        if age > timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES):
-            reset.used = 1
-            db.commit()
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid or expired reset token"
-            )
+    # Un token sin fecha de creación no se considera válido.
+    if not reset.created_at:
+        reset.used = 1
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired reset token"
+        )
+
+    age = datetime.utcnow() - reset.created_at
+    if age > timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES):
+        reset.used = 1
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired reset token"
+        )
 
     user = db.query(User).filter(
         User.id == reset.user_id

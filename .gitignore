@@ -1,16 +1,31 @@
 # Ignorar entorno virtual
 venv/
 .venv/
+env/
+ENV/
 
 # Ignorar cachés de Python
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Ignorar variables de entorno
+# Ignorar variables de entorno y secretos
 .env
-.env.local
+.env.*
 !.env.example
+
+# Ignorar bases de datos locales y archivos temporales
+*.db
+*.sqlite
+*.sqlite3
+*.tmp
+*.temp
+*.log
+*.bak
+*.swp
+*~
 
 # Ignorar basura del sistema
 .DS_Store

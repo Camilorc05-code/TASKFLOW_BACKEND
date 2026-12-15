@@ -239,8 +239,9 @@ INVITE_TOKEN_EXPIRE_HOURS = int(os.getenv("INVITE_TOKEN_EXPIRE_HOURS", "72"))
 
 
 def _invite_is_expired(invite: TeamInvite) -> bool:
+    # Un token sin fecha de creación no se considera válido.
     if not invite.created_at:
-        return False
+        return True
     return (datetime.utcnow() - invite.created_at) > timedelta(hours=INVITE_TOKEN_EXPIRE_HOURS)
 
 
@@ -260,7 +261,7 @@ def accept_invite(
     if _invite_is_expired(invite):
         invite.accepted = 2
         db.commit()
-        raise HTTPException(400, "Invite token has expired")
+        raise HTTPException(400, "Invalid, expired, or already used invite token")
 
     # La invitación solo puede aceptarla la persona con ese email.
     if (current_user.email or "").strip().lower() != (invite.email or "").strip().lower():

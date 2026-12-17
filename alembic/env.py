@@ -14,6 +14,7 @@ from app.models.team_member import (  # noqa: F401
 )
 from app.models.task import Task  # noqa: F401
 from app.models.backlog import Sprint, BacklogItem  # noqa: F401
+from app.models.security import RateLimitEvent  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

@@ -1,46 +1,40 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func
-from sqlalchemy.orm import Session
-from typing import List
 import os
 import secrets
-from datetime import datetime, timedelta
+from datetime import timedelta
+from typing import List
 
-from app.db.dependencies import get_db
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import func, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
 from app.auth.dependencies import get_current_user
-from app.models.user import User
-from app.models.task import Task
-from app.models.team_member import Team
-from app.models.team_member import TeamMember, TeamInvite, TeamProject
-from app.models.backlog import BacklogItem
-from app.schemas.team import (
-    TeamCreate, TeamOut, TeamMemberOut,
-    TeamInviteRequest, TeamInviteOut,
-    TeamProjectCreate, TeamProjectOut,
+from app.auth.permissions import assert_team_member, assert_team_owner, get_team
+from app.auth.rate_limit import check_rate_limits, invite_checks
+from app.auth.token_hash import (
+    claim_single_use_token,
+    hash_token,
+    stored_token_matches,
+    token_lookup_filter,
 )
+from app.db.dependencies import get_db
+from app.models.backlog import BacklogItem, Sprint
+from app.models.task import Task
+from app.models.team_member import Team, TeamInvite, TeamMember, TeamProject
+from app.models.user import User
+from app.schemas.team import (
+    TeamCreate,
+    TeamInviteOut,
+    TeamInviteRequest,
+    TeamMemberOut,
+    TeamOut,
+    TeamProjectCreate,
+    TeamProjectOut,
+)
+from app.utils.datetime_utils import utcnow
 from app.utils.email_service import send_team_invite_email
 
 router = APIRouter(prefix="/teams", tags=["teams"])
-
-
-# ── helpers ───────────────────────────────────────────────────────────────
-def _get_team_or_404(db, team_id):
-    team = db.query(Team).filter(Team.id == team_id).first()
-    if not team:
-        raise HTTPException(404, "Team not found")
-    return team
-
-def _assert_owner(team, current_user):
-    if team.owner_id != current_user.id:
-        raise HTTPException(403, "Only the team owner can perform this action")
-
-def _assert_member(db, team_id, user_id):
-    m = db.query(TeamMember).filter(
-        TeamMember.team_id == team_id,
-        TeamMember.user_id == user_id,
-    ).first()
-    if not m:
-        raise HTTPException(403, "You are not a member of this team")
 
 
 @router.post("/", response_model=TeamOut, status_code=201)
@@ -64,19 +58,17 @@ def list_teams(
     current_user: User = Depends(get_current_user),
 ):
     memberships = db.query(TeamMember).filter(TeamMember.user_id == current_user.id).all()
-    team_ids    = [m.team_id for m in memberships]
+    team_ids = [m.team_id for m in memberships]
     return db.query(Team).filter(Team.id.in_(team_ids)).all()
 
 
 @router.get("/{team_id}", response_model=TeamOut)
-def get_team(
+def get_team_detail(
     team_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    _assert_member(db, team_id, current_user.id)
-    return team
+    return assert_team_member(db, team_id, current_user)
 
 
 @router.delete("/{team_id}", status_code=204)
@@ -85,12 +77,19 @@ def delete_team(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    _assert_owner(team, current_user)
+    team = assert_team_owner(db, team_id, current_user)
 
     # Las tareas del equipo sobreviven al borrado, pero quedan sin equipo/proyecto.
     db.query(Task).filter(Task.team_id == team_id).update(
-        {"team_id": None, "project_id": None},
+        {"team_id": None, "project_id": None, "assigned_to": None},
+        synchronize_session=False,
+    )
+    db.query(BacklogItem).filter(BacklogItem.team_id == team_id).update(
+        {"team_id": None, "sprint_id": None, "assignee_id": None},
+        synchronize_session=False,
+    )
+    db.query(Sprint).filter(Sprint.team_id == team_id).update(
+        {"team_id": None},
         synchronize_session=False,
     )
     db.query(TeamMember).filter(TeamMember.team_id == team_id).delete()
@@ -106,8 +105,7 @@ def list_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _get_team_or_404(db, team_id)
-    _assert_member(db, team_id, current_user.id)
+    assert_team_member(db, team_id, current_user)
     rows = (
         db.query(TeamMember, User)
         .join(User, User.id == TeamMember.user_id)
@@ -127,42 +125,53 @@ def remove_member(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    if team.owner_id != current_user.id and current_user.id != user_id:
-        raise HTTPException(403, "Not authorized")
+    team = get_team(db, team_id)
+    is_owner = team.owner_id == current_user.id
+    is_self = current_user.id == user_id
+
+    # Externos y miembros que intentan eliminar a otro: mismo 404 que si el
+    # equipo no existiera. Así no se revela membresías ni existencia.
+    if not is_owner and not is_self:
+        raise HTTPException(404, "Team not found")
     if user_id == team.owner_id:
         raise HTTPException(400, "Cannot remove the team owner")
+
     m = db.query(TeamMember).filter(
         TeamMember.team_id == team_id,
         TeamMember.user_id == user_id,
     ).first()
-    if m:
-        # Lo que tenía asignado en este equipo queda sin asignar.
-        db.query(Task).filter(
-            Task.team_id == team_id,
-            Task.assigned_to == user_id,
-        ).update({"assigned_to": None}, synchronize_session=False)
-        db.query(BacklogItem).filter(
-            BacklogItem.team_id == team_id,
-            BacklogItem.assignee_id == user_id,
-        ).update({"assignee_id": None}, synchronize_session=False)
-        db.delete(m)
-        db.commit()
+    if not m:
+        raise HTTPException(404, "Team not found")
+
+    # Lo que tenía asignado en este equipo queda sin asignar.
+    db.query(Task).filter(
+        Task.team_id == team_id,
+        Task.assigned_to == user_id,
+    ).update({"assigned_to": None}, synchronize_session=False)
+    db.query(BacklogItem).filter(
+        BacklogItem.team_id == team_id,
+        BacklogItem.assignee_id == user_id,
+    ).update({"assignee_id": None}, synchronize_session=False)
+    db.delete(m)
+    db.commit()
 
 
 @router.post("/{team_id}/invite", status_code=200)
 def invite_member(
     team_id: int,
     data: TeamInviteRequest,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    _assert_owner(team, current_user)
+    # Se limita antes de validar el equipo: también cuenta intentos de miembros
+    # que prueban a escalar privilegios.
+    check_rate_limits(db, request, invite_checks(request, current_user.id))
+
+    team = assert_team_owner(db, team_id, current_user)
 
     email = data.email.strip().lower()
 
-    # Si el email ya es miembro del equipo, rechazar
     existing_user = db.query(User).filter(func.lower(User.email) == email).first()
     if existing_user:
         already = db.query(TeamMember).filter(
@@ -172,20 +181,18 @@ def invite_member(
         if already:
             raise HTTPException(400, "This user is already a member of the team")
 
-    # Cancelar invitaciones pendientes anteriores para este email
     db.query(TeamInvite).filter(
-        TeamInvite.team_id  == team_id,
+        TeamInvite.team_id == team_id,
         func.lower(TeamInvite.email) == email,
         TeamInvite.accepted == 0,
     ).update({"accepted": 2}, synchronize_session=False)
 
-    # Crear nueva invitación
     token = secrets.token_urlsafe(32)
-    invite = TeamInvite(team_id=team_id, email=email, token=token)
+    # Nunca se persiste el token original: solo su hash.
+    invite = TeamInvite(team_id=team_id, email=email, token_hash=hash_token(token))
     db.add(invite)
     db.commit()
 
-    # Enviar email (no bloquea aunque falle)
     email_sent = send_team_invite_email(
         to_email=email,
         team_name=team.name,
@@ -193,7 +200,6 @@ def invite_member(
         inviter_name=current_user.username,
     )
 
-    # No se devuelve el token en la respuesta: el enlace viaja solo por email.
     return {
         "message": f"Invitation sent to {email}",
         "email_sent": email_sent,
@@ -208,25 +214,23 @@ def list_invites(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    _assert_owner(team, current_user)
+    assert_team_owner(db, team_id, current_user)
     return db.query(TeamInvite).filter(
-        TeamInvite.team_id  == team_id,
+        TeamInvite.team_id == team_id,
         TeamInvite.accepted == 0,
     ).order_by(TeamInvite.created_at.desc()).all()
 
 
 @router.delete("/{team_id}/invites/{invite_id}", status_code=204)
 def cancel_invite(
-    team_id:   int,
+    team_id: int,
     invite_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    team = _get_team_or_404(db, team_id)
-    _assert_owner(team, current_user)
+    assert_team_owner(db, team_id, current_user)
     invite = db.query(TeamInvite).filter(
-        TeamInvite.id      == invite_id,
+        TeamInvite.id == invite_id,
         TeamInvite.team_id == team_id,
     ).first()
     if not invite:
@@ -239,10 +243,9 @@ INVITE_TOKEN_EXPIRE_HOURS = int(os.getenv("INVITE_TOKEN_EXPIRE_HOURS", "72"))
 
 
 def _invite_is_expired(invite: TeamInvite) -> bool:
-    # Un token sin fecha de creación no se considera válido.
     if not invite.created_at:
         return True
-    return (datetime.utcnow() - invite.created_at) > timedelta(hours=INVITE_TOKEN_EXPIRE_HOURS)
+    return (utcnow() - invite.created_at) > timedelta(hours=INVITE_TOKEN_EXPIRE_HOURS)
 
 
 @router.post("/invites/accept", status_code=200)
@@ -252,18 +255,22 @@ def accept_invite(
     current_user: User = Depends(get_current_user),
 ):
     invite = db.query(TeamInvite).filter(
-        TeamInvite.token == token,
+        token_lookup_filter(TeamInvite, token),
         TeamInvite.accepted == 0,
     ).first()
-    if not invite:
-        raise HTTPException(400, "Invalid, expired, or already used invite token")
+
+    invalid = HTTPException(400, "Invalid, expired, or already used invite token")
+
+    if not invite or not stored_token_matches(token, invite.token_hash, invite.token):
+        raise invalid
 
     if _invite_is_expired(invite):
-        invite.accepted = 2
-        db.commit()
-        raise HTTPException(400, "Invalid, expired, or already used invite token")
+        if claim_single_use_token(db, TeamInvite, token, "accepted") is not None:
+            invite.accepted = 2
+            db.commit()
+        raise invalid
 
-    # La invitación solo puede aceptarla la persona con ese email.
+    # Un email equivocado no quema el enlace.
     if (current_user.email or "").strip().lower() != (invite.email or "").strip().lower():
         raise HTTPException(403, "This invite was sent to a different email address")
 
@@ -272,13 +279,29 @@ def accept_invite(
         TeamMember.user_id == current_user.id,
     ).first()
     if existing:
-        invite.accepted = 1
+        if claim_single_use_token(db, TeamInvite, token, "accepted") is not None:
+            invite.accepted = 1
+            db.commit()
+        raise HTTPException(400, "You are already a member of this team")
+
+    if claim_single_use_token(db, TeamInvite, token, "accepted") is None:
+        raise invalid
+
+    invite.accepted = 1
+    db.add(TeamMember(team_id=invite.team_id, user_id=current_user.id, role="member"))
+    try:
+        db.commit()
+    except IntegrityError:
+        # Otra invitación/hilo creó la membresía primero: no duplicamos filas.
+        db.rollback()
+        db.execute(
+            update(TeamInvite)
+            .where(TeamInvite.id == invite.id, TeamInvite.accepted == 0)
+            .values(accepted=1, token=None, token_hash=hash_token(token))
+        )
         db.commit()
         raise HTTPException(400, "You are already a member of this team")
 
-    db.add(TeamMember(team_id=invite.team_id, user_id=current_user.id, role="member"))
-    invite.accepted = 1
-    db.commit()
     return {"message": "You have joined the team!", "team_id": invite.team_id}
 
 
@@ -289,7 +312,8 @@ def create_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _assert_member(db, team_id, current_user.id)
+    # Solo el propietario del equipo puede administrar proyectos.
+    assert_team_owner(db, team_id, current_user)
     project = TeamProject(name=data.name, description=data.description, team_id=team_id)
     db.add(project)
     db.commit()
@@ -303,5 +327,5 @@ def list_projects(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _assert_member(db, team_id, current_user.id)
+    assert_team_member(db, team_id, current_user)
     return db.query(TeamProject).filter(TeamProject.team_id == team_id).all()

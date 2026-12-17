@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String
+
 from app.db.database import Base
-from sqlalchemy.orm import relationship
+
 
 class User(Base):
     __tablename__ = "users"
@@ -9,5 +10,4 @@ class User(Base):
     username = Column(String, unique=True, nullable=False)
     email = Column(String, unique=True, nullable=False)
     password = Column(String, nullable=False)
-
-tasks = relationship("Task")
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")

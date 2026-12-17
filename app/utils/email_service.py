@@ -1,7 +1,10 @@
+import logging
 import os
 from html import escape
 import requests
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -20,7 +23,7 @@ def send_email(
     html: str
 ) -> bool:
     if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
-        print("[Brevo] Email service not configured; email omitted")
+        logger.warning("Brevo no configurado; no se envió el email")
         return False
 
     try:
@@ -48,15 +51,15 @@ def send_email(
         )
 
         if response.status_code in [200, 201]:
-            print("[Brevo] Email sent")
+            logger.info("Email enviado por Brevo")
             return True
 
         # No registrar el cuerpo de respuesta: puede contener datos sensibles.
-        print(f"[Brevo] Email send failed with status {response.status_code}")
+        logger.warning("Brevo rechazó el envío con status %s", response.status_code)
         return False
 
     except Exception:
-        print("[Brevo] Email send failed due to a network/service error")
+        logger.warning("No se pudo enviar el email por un error de red/servicio")
         return False
 
 

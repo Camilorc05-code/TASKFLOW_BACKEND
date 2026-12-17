@@ -48,4 +48,14 @@ def get_current_user(
     if user is None:
         raise credentials_exception
 
+    # Los JWT sin `ver` son legacy: solo siguen válidos mientras el usuario
+    # no haya cambiado/restablecido su contraseña (token_version == 0).
+    try:
+        token_version = int(payload.get("ver", 0))
+    except (TypeError, ValueError):
+        raise credentials_exception
+
+    if token_version != (user.token_version or 0):
+        raise credentials_exception
+
     return user

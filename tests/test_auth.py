@@ -1,5 +1,7 @@
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+from app.utils.datetime_utils import utcnow
 
 
 def _register(client, *, username=None, email=None, password="123456"):
@@ -88,7 +90,7 @@ def test_reset_password_confirm_expired_token_invalidated(client, monkeypatch):
     db = SessionLocal()
     try:
         t = db.query(PasswordResetToken).filter(PasswordResetToken.id == token_id).first()
-        t.created_at = datetime.utcnow() - timedelta(minutes=999)
+        t.created_at = utcnow() - timedelta(minutes=999)
         db.commit()
     finally:
         db.close()
@@ -102,8 +104,9 @@ def test_reset_password_confirm_expired_token_invalidated(client, monkeypatch):
 
     db = SessionLocal()
     try:
-        t = db.query(PasswordResetToken).filter(PasswordResetToken.token == "expired-token-1234567890").first()
+        t = db.query(PasswordResetToken).filter(PasswordResetToken.id == token_id).first()
         assert t.used == 1
+        assert t.token is None
     finally:
         db.close()
 
@@ -142,7 +145,8 @@ def test_reset_password_confirm_without_created_at_is_invalid(client):
 
     db = SessionLocal()
     try:
-        t = db.query(PasswordResetToken).filter(PasswordResetToken.token == "nodate-token-1234567890").first()
+        t = db.query(PasswordResetToken).filter(PasswordResetToken.id == token_id).first()
         assert t.used == 1
+        assert t.token is None
     finally:
         db.close()

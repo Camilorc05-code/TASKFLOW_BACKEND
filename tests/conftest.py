@@ -8,6 +8,10 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key")
 os.environ.setdefault("ALGORITHM", "HS256")
 os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
 os.environ.setdefault("RESET_TOKEN_IN_RESPONSE", "false")
+# La suite funcional no debe agotar límites por compartir IP de TestClient;
+# los límites se prueban explícitamente en test_security_controls.py.
+os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
+os.environ.setdefault("TRUST_PROXY_HEADERS", "false")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:

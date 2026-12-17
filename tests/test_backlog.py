@@ -111,7 +111,7 @@ def test_backlog_team_access_validation(client):
         json={"name": "S", "team_id": team_id},
         headers=_auth(outsider["token"]),
     )
-    assert forbidden.status_code == 403
+    assert forbidden.status_code == 404
 
     # Owner can create sprint and item for own team.
     sprint = client.post(

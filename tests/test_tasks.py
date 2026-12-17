@@ -1,5 +1,7 @@
 import uuid
 
+from token_capture import capture_invite_token
+
 
 def _register_and_login(client, *, username=None, email=None, password="123456"):
     unique = uuid.uuid4().hex[:8]
@@ -71,7 +73,7 @@ def test_task_team_project_and_assignee_permissions(client, monkeypatch):
     member = _register_and_login(client)
     outsider = _register_and_login(client)
 
-    monkeypatch.setattr("app.routes.team.send_team_invite_email", lambda **kwargs: True)
+    captured = capture_invite_token(monkeypatch)
 
     team = client.post("/teams/", json={"name": "Team T"}, headers=_auth(owner["token"]))
     assert team.status_code == 201
@@ -84,15 +86,8 @@ def test_task_team_project_and_assignee_permissions(client, monkeypatch):
         headers=_auth(owner["token"]),
     )
     assert invite.status_code == 200
-    # fetch token from DB via accept flow is not possible (secure). Instead create a new invite and read DB.
-    from app.db.database import SessionLocal
-    from app.models.team_member import TeamInvite
-    db = SessionLocal()
-    try:
-        inv = db.query(TeamInvite).filter(TeamInvite.team_id == team_id, TeamInvite.accepted == 0).first()
-        token = inv.token
-    finally:
-        db.close()
+    # El token solo está disponible en el "email" simulado; en DB se guarda su hash.
+    token = captured["token"]
     accepted = client.post(f"/teams/invites/accept?token={token}", headers=_auth(member["token"]))
     assert accepted.status_code == 200
 
@@ -129,7 +124,7 @@ def test_task_team_project_and_assignee_permissions(client, monkeypatch):
         json={"title": "bad", "team_id": team_id},
         headers=_auth(outsider["token"]),
     )
-    assert forbidden_create.status_code == 403
+    assert forbidden_create.status_code == 404
 
     # Cannot assign to non-member.
     bad_assignee = client.put(

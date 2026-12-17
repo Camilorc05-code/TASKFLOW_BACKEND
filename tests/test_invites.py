@@ -1,8 +1,10 @@
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from app.models.team_member import TeamInvite
 from app.db.database import SessionLocal
+from app.utils.datetime_utils import utcnow
+from token_capture import capture_invite_token
 
 
 def _register_and_login(client, *, username=None, email=None, password="123456"):
@@ -39,7 +41,7 @@ def test_invite_response_does_not_expose_token(client, monkeypatch):
     team_id = team.json()["id"]
 
     # Avoid real email sending
-    monkeypatch.setattr("app.routes.team.send_team_invite_email", lambda **kwargs: True)
+    captured = capture_invite_token(monkeypatch)
 
     res = client.post(
         f"/teams/{team_id}/invite",
@@ -58,7 +60,9 @@ def test_invite_response_does_not_expose_token(client, monkeypatch):
         inv = db.query(TeamInvite).filter(TeamInvite.team_id == team_id).first()
         assert inv is not None
         assert inv.email == invited["email"]
-        assert inv.token
+        assert inv.token is None
+        assert inv.token_hash
+        assert captured["token"]
     finally:
         db.close()
 
@@ -71,7 +75,7 @@ def test_invite_accept_requires_invited_email_and_is_single_use(client, monkeypa
     team = client.post("/teams/", json={"name": "Team B"}, headers=_auth(owner["token"]))
     team_id = team.json()["id"]
 
-    monkeypatch.setattr("app.routes.team.send_team_invite_email", lambda **kwargs: True)
+    captured = capture_invite_token(monkeypatch)
     res = client.post(
         f"/teams/{team_id}/invite",
         json={"email": invited["email"]},
@@ -79,12 +83,7 @@ def test_invite_accept_requires_invited_email_and_is_single_use(client, monkeypa
     )
     assert res.status_code == 200
 
-    db = SessionLocal()
-    try:
-        inv = db.query(TeamInvite).filter(TeamInvite.team_id == team_id, TeamInvite.accepted == 0).first()
-        token = inv.token
-    finally:
-        db.close()
+    token = captured["token"]
 
     # Wrong user cannot accept.
     wrong = client.post(f"/teams/invites/accept?token={token}", headers=_auth(other["token"]))
@@ -106,7 +105,7 @@ def test_expired_invite_cannot_be_accepted(client, monkeypatch):
     team = client.post("/teams/", json={"name": "Team C"}, headers=_auth(owner["token"]))
     team_id = team.json()["id"]
 
-    monkeypatch.setattr("app.routes.team.send_team_invite_email", lambda **kwargs: True)
+    captured = capture_invite_token(monkeypatch)
     client.post(
         f"/teams/{team_id}/invite",
         json={"email": invited["email"]},
@@ -116,12 +115,12 @@ def test_expired_invite_cannot_be_accepted(client, monkeypatch):
     db = SessionLocal()
     try:
         inv = db.query(TeamInvite).filter(TeamInvite.team_id == team_id, TeamInvite.accepted == 0).first()
-        inv.created_at = datetime.utcnow() - timedelta(hours=73)
-        token = inv.token
+        inv.created_at = utcnow() - timedelta(hours=73)
         db.commit()
     finally:
         db.close()
 
+    token = captured["token"]
     res = client.post(f"/teams/invites/accept?token={token}", headers=_auth(invited["token"]))
     assert res.status_code == 400
     assert "expired" in res.json()["detail"].lower()

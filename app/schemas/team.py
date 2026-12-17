@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from typing import Optional
 from datetime import datetime
 
@@ -14,8 +14,7 @@ class TeamOut(BaseModel):
     description: Optional[str] = None
     owner_id: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TeamMemberOut(BaseModel):
@@ -24,8 +23,7 @@ class TeamMemberOut(BaseModel):
     email: str
     role: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TeamInviteRequest(BaseModel):
@@ -39,8 +37,7 @@ class TeamInviteOut(BaseModel):
     accepted: int          # 0=pending, 1=accepted, 2=cancelled
     created_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TeamProjectCreate(BaseModel):
@@ -54,5 +51,4 @@ class TeamProjectOut(BaseModel):
     description: Optional[str] = None
     team_id: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

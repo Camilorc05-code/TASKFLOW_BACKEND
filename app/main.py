@@ -5,16 +5,12 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError, DBAPIError
 from sqlalchemy.orm import Session
 
-from app.db.database import engine
 from app.db.dependencies import get_db
 from app.models.user import User
-from app.models.team_member import Team
-from app.models.task import Task
-from app.models.backlog import Sprint, BacklogItem
 
 from app.routes.auth import router as auth_router
 from app.routes.team import router as team_router
@@ -34,8 +30,9 @@ default_origins = [
     "https://taskflow-camilorc-05.vercel.app",
 ]
 
-# Permite agregar orígenes extra sin tocar el código:
-# ALLOWED_ORIGINS=https://midominio.com,https://otro.com
+# Orígenes adicionales (por ejemplo, previews de Vercel) se declaran uno por uno
+# para no habilitar automáticamente cualquier app desplegada en *.vercel.app.
+# ALLOWED_ORIGINS=https://midominio.com,https://preview.vercel.app
 extra_origins = [
     origin.strip()
     for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
@@ -45,12 +42,10 @@ extra_origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=default_origins + extra_origins,
-    # Los previews de Vercel cambian de URL en cada deploy.
-    allow_origin_regex=r"https://.*\.vercel\.app",
     # La autenticación viaja en el header Authorization, no en cookies.
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
@@ -117,27 +112,20 @@ REQUIRED_TABLES = (
     "sprints",
     "backlog_items",
     "password_reset_tokens",
+    "rate_limit_events",
 )
 
 
 def _database_status(db: Session):
     """Devuelve (ok, detalle). Distingue 'sin conexión' de 'sin migraciones'."""
     try:
-        db.execute(text("SELECT 1"))
+        with db.get_bind().connect() as connection:
+            connection.execute(text("SELECT 1"))
+            table_names = set(inspect(connection).get_table_names())
     except Exception:
         return False, {"status": "error", "database": "unavailable"}
 
-    try:
-        missing = [
-            table
-            for table in REQUIRED_TABLES
-            if db.execute(
-                text("SELECT to_regclass(:name)"), {"name": f"public.{table}"}
-            ).scalar()
-            is None
-        ]
-    except Exception:
-        return False, {"status": "error", "database": "unavailable"}
+    missing = [table for table in REQUIRED_TABLES if table not in table_names]
 
     if missing:
         return False, {

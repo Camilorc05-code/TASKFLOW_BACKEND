@@ -1,8 +1,8 @@
 from sqlalchemy import Column, Integer, String, Text, Date, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
-from datetime import datetime
 
-from app.db.database import Base          
+from app.db.database import Base
+from app.utils.datetime_utils import utcnow
 
 class Sprint(Base):
     __tablename__ = "sprints"
@@ -15,7 +15,7 @@ class Sprint(Base):
     status     = Column(String, default="planning")  # planning | active | completed
     team_id    = Column(Integer, ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
     owner_id   = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     items = relationship("BacklogItem", back_populates="sprint", lazy="dynamic")
 
@@ -35,6 +35,6 @@ class BacklogItem(Base):
     labels       = Column(String, nullable=True)         
     item_type    = Column(String, default="story")       
     status       = Column(String, default="backlog")    
-    created_at   = Column(DateTime, default=datetime.utcnow)
+    created_at   = Column(DateTime, default=utcnow)
 
     sprint = relationship("Sprint", back_populates="items")

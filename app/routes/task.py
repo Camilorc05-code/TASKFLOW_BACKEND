@@ -2,68 +2,31 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.schemas.task import TaskCreate, TaskUpdate
-from app.models.task import Task
-from app.models.team_member import TeamMember, TeamProject
-from app.db.dependencies import get_db
 from app.auth.dependencies import get_current_user
+from app.auth.permissions import (
+    assert_task_action,
+    assert_team_member,
+    assert_team_owner,
+    get_project_in_team,
+    team_ids_for_user,
+    validate_assignee_in_team,
+)
+from app.db.dependencies import get_db
+from app.models.task import Task
 from app.models.user import User
+from app.schemas.task import TaskCreate, TaskUpdate
 
 router = APIRouter(prefix="/tasks")
 
 
-# ── helpers ───────────────────────────────────────────────────────────────
-def _team_ids(db: Session, user_id: int):
-    return [
-        row[0]
-        for row in db.query(TeamMember.team_id)
-        .filter(TeamMember.user_id == user_id)
-        .all()
-    ]
-
-
-def _assert_team_access(db: Session, user: User, team_id):
-    """El usuario solo puede tocar tareas de equipos a los que pertenece."""
-    if team_id is None:
-        return
-    member = db.query(TeamMember).filter(
-        TeamMember.team_id == team_id,
-        TeamMember.user_id == user.id,
-    ).first()
-    if not member:
-        raise HTTPException(403, "You are not a member of this team")
-
-
-def _validate_assignee(db: Session, user: User, assigned_to, team_id):
-    if assigned_to is None:
-        return
-    assignee = db.query(User).filter(User.id == assigned_to).first()
-    if not assignee:
-        raise HTTPException(400, "Assignee not found")
-    if assigned_to == user.id:
-        return
-    if team_id is None:
-        raise HTTPException(400, "Assign the task to a team before assigning another user")
-    member = db.query(TeamMember).filter(
-        TeamMember.team_id == team_id,
-        TeamMember.user_id == assigned_to,
-    ).first()
-    if not member:
-        raise HTTPException(400, "Assignee must be a member of the team")
-
-
-def _validate_project(db: Session, project_id, team_id):
-    if project_id is None:
-        return
-    project = db.query(TeamProject).filter(TeamProject.id == project_id).first()
-    if not project:
-        raise HTTPException(400, "Project not found")
-    if team_id is None or project.team_id != team_id:
-        raise HTTPException(400, "Project does not belong to the selected team")
+# Campos que un miembro (no owner) puede cambiar sobre su propia tarea asignada.
+MEMBER_EDITABLE_FIELDS = {"title", "description", "status", "priority", "due_date"}
+# Campos que implican relaciones/estructura y solo puede tocar el owner.
+OWNER_ONLY_FIELDS = {"team_id", "project_id", "assigned_to"}
 
 
 def _visible_tasks(db: Session, user: User):
-    team_ids = _team_ids(db, user.id)
+    team_ids = team_ids_for_user(db, user.id)
     query = db.query(Task)
     if team_ids:
         return query.filter(or_(Task.owner_id == user.id, Task.team_id.in_(team_ids)))
@@ -71,27 +34,54 @@ def _visible_tasks(db: Session, user: User):
 
 
 def _get_visible_task(db: Session, task_id: int, user: User) -> Task:
-    task = _visible_tasks(db, user).filter(Task.id == task_id).first()
+    task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(404, "Task not found")
+    assert_task_action(db, task, user, "view")
     return task
 
 
-# ── endpoints ─────────────────────────────────────────────────────────────
+def _validate_personal_assignee(user: User, assigned_to: int | None):
+    if assigned_to is None:
+        return
+    if assigned_to != user.id:
+        raise HTTPException(400, "Personal tasks can only be assigned to yourself")
+
+
+def _validate_project_for_team(db: Session, project_id: int | None, team_id: int | None):
+    if project_id is None:
+        return
+    if team_id is None:
+        raise HTTPException(400, "Project does not belong to the selected team")
+    get_project_in_team(db, project_id, team_id)
+
+
 @router.post("/")
 def create_task(
     task: TaskCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    _assert_team_access(db, current_user, task.team_id)
-    _validate_assignee(db, current_user, task.assigned_to, task.team_id)
-    _validate_project(db, task.project_id, task.team_id)
+    team_id = task.team_id
+
+    if team_id is not None:
+        # Cualquier miembro del equipo puede crear tareas.
+        team = assert_team_member(db, team_id, current_user)
+        is_owner = team.owner_id == current_user.id
+        # Los miembros pueden asignar la tarea solo a sí mismos o dejarla sin asignar.
+        if not is_owner and task.assigned_to not in (None, current_user.id):
+            raise HTTPException(403, "Members can only assign tasks to themselves")
+        _validate_project_for_team(db, task.project_id, team_id)
+        validate_assignee_in_team(db, task.assigned_to, team_id)
+    else:
+        # Tarea personal: solo se permite asignársela a uno mismo.
+        _validate_personal_assignee(current_user, task.assigned_to)
+        _validate_project_for_team(db, task.project_id, None)
 
     new_task = Task(
         title=task.title,
         description=task.description,
-        team_id=task.team_id,
+        team_id=team_id,
         project_id=task.project_id,
         assigned_to=task.assigned_to,
         status=task.status,
@@ -116,6 +106,10 @@ def get_tasks(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    if team_id is not None:
+        # Evita filtrar/descubrir equipos ajenos.
+        assert_team_member(db, team_id, current_user)
+
     query = _visible_tasks(db, current_user)
 
     if status:
@@ -146,7 +140,11 @@ def update_task(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    task = _get_visible_task(db, task_id, current_user)
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Task not found")
+    assert_task_action(db, task, user=current_user, action="edit")
+
     values = updated_task.model_dump(exclude_unset=True)
 
     # Campos NOT NULL: ignoramos nulls explícitos.
@@ -154,18 +152,66 @@ def update_task(
         if field in values and values[field] is None:
             values.pop(field)
 
-    new_team_id = values.get("team_id", task.team_id)
-    if "team_id" in values:
-        _assert_team_access(db, current_user, new_team_id)
-        # Al mover la tarea a otro equipo, proyecto y asignado anteriores
-        # dejarían de ser válidos. Se limpian salvo que el cliente los envíe.
-        if new_team_id != task.team_id:
-            values.setdefault("project_id", None)
-            values.setdefault("assigned_to", None)
-    if "assigned_to" in values:
-        _validate_assignee(db, current_user, values["assigned_to"], new_team_id)
-    if "project_id" in values:
-        _validate_project(db, values["project_id"], new_team_id)
+    if task.team_id is not None:
+        team = assert_team_member(db, task.team_id, current_user)
+        is_owner = team.owner_id == current_user.id
+
+        # Un miembro solo puede editar sus tareas asignadas y solo campos seguros.
+        if not is_owner:
+            forbidden = set(values) - MEMBER_EDITABLE_FIELDS
+            if forbidden:
+                raise HTTPException(403, "You can only modify the content/status of tasks assigned to you")
+            # Defensa adicional: aunque no venga en el payload, nunca tocar relaciones.
+            for rel in OWNER_ONLY_FIELDS:
+                if rel in values:
+                    raise HTTPException(403, "Only the team owner can modify task assignments or team relations")
+        else:
+            # Owner: validar relaciones destino antes de persistir.
+            new_team_id = values.get("team_id", task.team_id)
+            if "team_id" in values:
+                if new_team_id is None:
+                    # Pasar una tarea de equipo a personal solo lo permite el owner actual
+                    # y la tarea queda bajo su propiedad personal.
+                    values.setdefault("project_id", None)
+                    # Si no se especifica asignado, conservarlo solo si es el owner.
+                    if "assigned_to" not in values and task.assigned_to != current_user.id:
+                        values["assigned_to"] = None
+                else:
+                    # Mover entre equipos requiere ser owner del equipo destino.
+                    assert_team_owner(db, new_team_id, current_user)
+                    if new_team_id != task.team_id:
+                        values.setdefault("project_id", None)
+                        values.setdefault("assigned_to", None)
+
+            effective_team_id = values.get("team_id", task.team_id)
+            effective_project_id = values.get("project_id", task.project_id)
+            effective_assignee = values.get("assigned_to", task.assigned_to)
+
+            if effective_team_id is None:
+                _validate_personal_assignee(current_user, effective_assignee)
+                if effective_project_id is not None:
+                    raise HTTPException(400, "Personal tasks cannot belong to a team project")
+            else:
+                if "project_id" in values or ("team_id" in values and effective_team_id != task.team_id):
+                    _validate_project_for_team(db, effective_project_id, effective_team_id)
+                if "assigned_to" in values or ("team_id" in values and effective_team_id != task.team_id):
+                    validate_assignee_in_team(db, effective_assignee, effective_team_id)
+    else:
+        # Tarea personal: solo el dueño (ya validado por assert_task_action).
+        if "team_id" in values and values["team_id"] is not None:
+            new_team_id = values["team_id"]
+            assert_team_owner(db, new_team_id, current_user)
+            _validate_project_for_team(db, values.get("project_id"), new_team_id)
+            validate_assignee_in_team(db, values.get("assigned_to"), new_team_id)
+        else:
+            # Mantenerla personal.
+            if "project_id" in values and values["project_id"] is not None:
+                raise HTTPException(400, "Personal tasks cannot belong to a team project")
+            if "assigned_to" in values:
+                _validate_personal_assignee(current_user, values["assigned_to"])
+            # No permitir inyectar team_id None + project inconsistente por otros medios.
+            if "team_id" in values:
+                values["team_id"] = None
 
     for field, value in values.items():
         setattr(task, field, value)
@@ -181,7 +227,10 @@ def delete_task(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    task = _get_visible_task(db, task_id, current_user)
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(404, "Task not found")
+    assert_task_action(db, task, user=current_user, action="delete")
 
     db.delete(task)
     db.commit()

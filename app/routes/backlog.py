@@ -1,43 +1,36 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from typing import List, Optional
+import calendar as cal
 import logging
+from datetime import date as dt
+from typing import List, Optional
 
-from app.db.dependencies import get_db
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
 from app.auth.dependencies import get_current_user
+from app.auth.permissions import (
+    assert_team_member,
+    assert_team_owner,
+    get_membership,
+    team_ids_for_user,
+    validate_assignee_in_team,
+)
+from app.db.dependencies import get_db
+from app.models.backlog import BacklogItem, Sprint
+from app.models.task import Task
 from app.models.user import User
-from app.models.backlog import Sprint, BacklogItem
-from app.models.team_member import TeamMember
 from app.schemas.backlog import (
-    SprintCreate, SprintUpdate, SprintOut,
-    BacklogItemCreate, BacklogItemUpdate, BacklogItemOut,
+    BacklogItemCreate,
+    BacklogItemOut,
+    BacklogItemUpdate,
     MoveToSprintRequest,
+    SprintCreate,
+    SprintOut,
+    SprintUpdate,
 )
 
 router = APIRouter(prefix="/backlog", tags=["backlog"])
 logger = logging.getLogger("taskflow.backlog")
-
-
-# ── helpers ───────────────────────────────────────────────────────────────
-def _assert_team_access(db: Session, user: User, team_id):
-    if team_id is None:
-        return
-    member = db.query(TeamMember).filter(
-        TeamMember.team_id == team_id,
-        TeamMember.user_id == user.id,
-    ).first()
-    if not member:
-        raise HTTPException(403, "You are not a member of this team")
-
-
-def _get_owned_sprint(db: Session, sprint_id: int, user: User, status_code: int = 404) -> Sprint:
-    sprint = db.query(Sprint).filter(
-        Sprint.id == sprint_id,
-        Sprint.owner_id == user.id,
-    ).first()
-    if not sprint:
-        raise HTTPException(status_code, "Sprint not found")
-    return sprint
 
 
 def _validate_dates(start_date, end_date):
@@ -45,19 +38,92 @@ def _validate_dates(start_date, end_date):
         raise HTTPException(400, "End date cannot be earlier than start date")
 
 
-def _validate_assignee(db: Session, assignee_id, team_id):
-    if assignee_id is None:
-        return
-    assignee = db.query(User).filter(User.id == assignee_id).first()
-    if not assignee:
-        raise HTTPException(400, "Assignee not found")
-    if team_id is not None:
-        member = db.query(TeamMember).filter(
-            TeamMember.team_id == team_id,
-            TeamMember.user_id == assignee_id,
-        ).first()
-        if not member:
-            raise HTTPException(400, "Assignee must be a member of the team")
+def _validate_sprint_for_team(db: Session, sprint_id: int | None, team_id: int | None, user: User) -> Sprint | None:
+    if sprint_id is None:
+        return None
+    sprint = db.query(Sprint).filter(Sprint.id == sprint_id).first()
+    if not sprint:
+        raise HTTPException(400, "Sprint not found")
+    if team_id is None:
+        # Ítems personales solo pueden ir a sprints personales del mismo usuario.
+        if sprint.team_id is not None or sprint.owner_id != user.id:
+            raise HTTPException(400, "Sprint not found")
+        return sprint
+    if sprint.team_id != team_id:
+        # Mismo detalle que un sprint inexistente: no revelamos su existencia.
+        raise HTTPException(400, "Sprint not found")
+    return sprint
+
+
+def _validate_sprint_move(db: Session, sprint: Sprint, new_team_id: int | None, user: User) -> list[BacklogItem]:
+    """
+    Regla de negocio explícita: al mover un sprint, sus ítems se mueven con él.
+    La operación solo continúa si el dueño del sprint y todos los responsables
+    son válidos en el destino; de lo contrario se rechaza sin escribir nada.
+    """
+    if new_team_id == sprint.team_id:
+        return []
+
+    items = db.query(BacklogItem).filter(BacklogItem.sprint_id == sprint.id).all()
+    for item in items:
+        if item.assignee_id is None:
+            continue
+        if new_team_id is None:
+            if item.assignee_id != user.id:
+                raise HTTPException(400, "Personal sprint items can only be assigned to their owner")
+        elif not get_membership(db, new_team_id, item.assignee_id):
+            raise HTTPException(400, "Sprint has items assigned to users outside the target team")
+
+    if new_team_id is None:
+        if sprint.owner_id != user.id:
+            raise HTTPException(400, "Only the sprint owner can move it to a personal sprint")
+    elif not get_membership(db, new_team_id, sprint.owner_id):
+        raise HTTPException(400, "Sprint owner is not a member of the target team")
+
+    return items
+
+
+def _visible_sprints_query(db: Session, user: User):
+    team_ids = team_ids_for_user(db, user.id)
+    q = db.query(Sprint)
+    if team_ids:
+        return q.filter(or_(Sprint.owner_id == user.id, Sprint.team_id.in_(team_ids)))
+    return q.filter(Sprint.owner_id == user.id)
+
+
+def _visible_items_query(db: Session, user: User):
+    team_ids = team_ids_for_user(db, user.id)
+    q = db.query(BacklogItem)
+    if team_ids:
+        return q.filter(or_(BacklogItem.owner_id == user.id, BacklogItem.team_id.in_(team_ids)))
+    return q.filter(BacklogItem.owner_id == user.id)
+
+
+def _get_visible_sprint(db: Session, sprint_id: int, user: User) -> Sprint:
+    sprint = db.query(Sprint).filter(Sprint.id == sprint_id).first()
+    if not sprint:
+        raise HTTPException(404, "Sprint not found")
+    if sprint.team_id is None:
+        if sprint.owner_id != user.id:
+            raise HTTPException(404, "Sprint not found")
+        return sprint
+    # Miembro puede ver; si no pertenece, ocultar existencia.
+    if not get_membership(db, sprint.team_id, user.id):
+        raise HTTPException(404, "Sprint not found")
+    return sprint
+
+
+def _get_visible_item(db: Session, item_id: int, user: User) -> BacklogItem:
+    item = db.query(BacklogItem).filter(BacklogItem.id == item_id).first()
+    if not item:
+        raise HTTPException(404, "Item not found")
+    if item.team_id is None:
+        if item.owner_id != user.id:
+            raise HTTPException(404, "Item not found")
+        return item
+    if not get_membership(db, item.team_id, user.id):
+        raise HTTPException(404, "Item not found")
+    return item
 
 
 # ── sprints ───────────────────────────────────────────────────────────────
@@ -67,7 +133,12 @@ def create_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _assert_team_access(db, current_user, data.team_id)
+    # Solo el propietario del equipo puede administrar sprints.
+    if data.team_id is None:
+        # Sprint personal: permitido para el usuario autenticado.
+        pass
+    else:
+        assert_team_owner(db, data.team_id, current_user)
     _validate_dates(data.start_date, data.end_date)
 
     sprint = Sprint(**data.model_dump(), owner_id=current_user.id)
@@ -83,8 +154,10 @@ def list_sprints(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    q = db.query(Sprint).filter(Sprint.owner_id == current_user.id)
-    if team_id:
+    if team_id is not None:
+        assert_team_member(db, team_id, current_user)
+    q = _visible_sprints_query(db, current_user)
+    if team_id is not None:
         q = q.filter(Sprint.team_id == team_id)
     return q.order_by(Sprint.created_at.desc()).all()
 
@@ -95,8 +168,7 @@ def get_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    sprint = _get_owned_sprint(db, sprint_id, current_user)
-    return sprint
+    return _get_visible_sprint(db, sprint_id, current_user)
 
 
 @router.put("/sprints/{sprint_id}", response_model=SprintOut)
@@ -106,16 +178,28 @@ def update_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    sprint = _get_owned_sprint(db, sprint_id, current_user)
-    values = data.model_dump(exclude_unset=True)
+    sprint = db.query(Sprint).filter(Sprint.id == sprint_id).first()
+    if not sprint:
+        raise HTTPException(404, "Sprint not found")
 
-    # Estos campos son obligatorios en la base de datos.
+    # Solo owner del recurso/equipo.
+    if sprint.team_id is None:
+        if sprint.owner_id != current_user.id:
+            raise HTTPException(404, "Sprint not found")
+    else:
+        assert_team_owner(db, sprint.team_id, current_user)
+
+    values = data.model_dump(exclude_unset=True)
     for field in ("name", "status"):
         if field in values and values[field] is None:
             values.pop(field)
 
+    new_team_id = values.get("team_id", sprint.team_id)
+    items_to_move: list[BacklogItem] = []
     if "team_id" in values:
-        _assert_team_access(db, current_user, values["team_id"])
+        if new_team_id is not None:
+            assert_team_owner(db, new_team_id, current_user)
+        items_to_move = _validate_sprint_move(db, sprint, new_team_id, current_user)
 
     start_date = values.get("start_date", sprint.start_date)
     end_date = values.get("end_date", sprint.end_date)
@@ -123,6 +207,10 @@ def update_sprint(
 
     for field, value in values.items():
         setattr(sprint, field, value)
+
+    # Los ítems acompañan al sprint en la misma transacción.
+    for item in items_to_move:
+        item.team_id = new_team_id
 
     db.commit()
     db.refresh(sprint)
@@ -135,7 +223,15 @@ def delete_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    sprint = _get_owned_sprint(db, sprint_id, current_user)
+    sprint = db.query(Sprint).filter(Sprint.id == sprint_id).first()
+    if not sprint:
+        raise HTTPException(404, "Sprint not found")
+    if sprint.team_id is None:
+        if sprint.owner_id != current_user.id:
+            raise HTTPException(404, "Sprint not found")
+    else:
+        assert_team_owner(db, sprint.team_id, current_user)
+
     db.query(BacklogItem).filter(BacklogItem.sprint_id == sprint_id).update(
         {"sprint_id": None, "status": "backlog"},
         synchronize_session=False,
@@ -151,10 +247,16 @@ def create_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _assert_team_access(db, current_user, data.team_id)
-    if data.sprint_id is not None:
-        _get_owned_sprint(db, data.sprint_id, current_user, status_code=400)
-    _validate_assignee(db, data.assignee_id, data.team_id)
+    if data.team_id is None:
+        # Ítem personal.
+        if data.assignee_id is not None and data.assignee_id != current_user.id:
+            raise HTTPException(400, "Personal backlog items can only be assigned to yourself")
+        _validate_sprint_for_team(db, data.sprint_id, None, current_user)
+    else:
+        # Solo el owner del equipo gestiona backlog.
+        assert_team_owner(db, data.team_id, current_user)
+        _validate_sprint_for_team(db, data.sprint_id, data.team_id, current_user)
+        validate_assignee_in_team(db, data.assignee_id, data.team_id)
 
     item = BacklogItem(**data.model_dump(), owner_id=current_user.id)
     db.add(item)
@@ -166,17 +268,22 @@ def create_item(
 @router.get("/items", response_model=List[BacklogItemOut])
 def list_items(
     sprint_id: Optional[int] = None,
-    team_id:   Optional[int] = None,
-    unassigned_sprint: bool = False,   # True = only items with no sprint (pure backlog)
+    team_id: Optional[int] = None,
+    unassigned_sprint: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    q = db.query(BacklogItem).filter(BacklogItem.owner_id == current_user.id)
+    if team_id is not None:
+        assert_team_member(db, team_id, current_user)
+    if sprint_id is not None:
+        _get_visible_sprint(db, sprint_id, current_user)
+
+    q = _visible_items_query(db, current_user)
     if unassigned_sprint:
         q = q.filter(BacklogItem.sprint_id.is_(None))
     elif sprint_id is not None:
         q = q.filter(BacklogItem.sprint_id == sprint_id)
-    if team_id:
+    if team_id is not None:
         q = q.filter(BacklogItem.team_id == team_id)
     return q.order_by(BacklogItem.created_at.desc()).all()
 
@@ -187,13 +294,7 @@ def get_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(BacklogItem).filter(
-        BacklogItem.id == item_id,
-        BacklogItem.owner_id == current_user.id
-    ).first()
-    if not item:
-        raise HTTPException(404, "Item not found")
-    return item
+    return _get_visible_item(db, item_id, current_user)
 
 
 @router.put("/items/{item_id}", response_model=BacklogItemOut)
@@ -203,35 +304,48 @@ def update_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(BacklogItem).filter(
-        BacklogItem.id == item_id,
-        BacklogItem.owner_id == current_user.id,
-    ).first()
+    item = db.query(BacklogItem).filter(BacklogItem.id == item_id).first()
     if not item:
         raise HTTPException(404, "Item not found")
 
-    values = data.model_dump(exclude_unset=True)
+    if item.team_id is None:
+        if item.owner_id != current_user.id:
+            raise HTTPException(404, "Item not found")
+    else:
+        assert_team_owner(db, item.team_id, current_user)
 
-    # Campos NOT NULL: ignoramos nulls explícitos para no romper la fila.
+    values = data.model_dump(exclude_unset=True)
     for field in ("title", "priority", "item_type", "status"):
         if field in values and values[field] is None:
             values.pop(field)
 
-    if "sprint_id" in values and values["sprint_id"] is not None:
-        _get_owned_sprint(db, values["sprint_id"], current_user, status_code=400)
+    new_team_id = values.get("team_id", item.team_id)
     if "team_id" in values:
-        _assert_team_access(db, current_user, values["team_id"])
+        if new_team_id is None:
+            # Mover a personal: limpiar relaciones de equipo incompatibles.
+            values.setdefault("sprint_id", None)
+            if "assignee_id" not in values and item.assignee_id != current_user.id:
+                values["assignee_id"] = None
+        else:
+            assert_team_owner(db, new_team_id, current_user)
+            if new_team_id != item.team_id:
+                values.setdefault("sprint_id", None)
+                values.setdefault("assignee_id", None)
 
-    team_id = values.get("team_id", item.team_id)
-    if "assignee_id" in values:
-        _validate_assignee(db, values["assignee_id"], team_id)
+    effective_team_id = values.get("team_id", item.team_id)
+    effective_sprint_id = values.get("sprint_id", item.sprint_id)
+    effective_assignee = values.get("assignee_id", item.assignee_id)
 
-    # Si cambia el equipo, el sprint actual no puede quedar en otro equipo.
-    sprint_id = values.get("sprint_id", item.sprint_id)
-    if sprint_id is not None and "team_id" in values:
-        sprint = _get_owned_sprint(db, sprint_id, current_user)
-        if sprint.team_id is not None and sprint.team_id != team_id:
-            raise HTTPException(400, "Sprint belongs to a different team")
+    if effective_team_id is None:
+        _validate_sprint_for_team(db, effective_sprint_id, None, current_user)
+        if effective_assignee is not None and effective_assignee != current_user.id:
+            raise HTTPException(400, "Personal backlog items can only be assigned to yourself")
+    else:
+        # Validar sprint contra equipo efectivo.
+        if "sprint_id" in values or ("team_id" in values and effective_team_id != item.team_id):
+            _validate_sprint_for_team(db, effective_sprint_id, effective_team_id, current_user)
+        if "assignee_id" in values or ("team_id" in values and effective_team_id != item.team_id):
+            validate_assignee_in_team(db, effective_assignee, effective_team_id)
 
     for field, value in values.items():
         setattr(item, field, value)
@@ -248,20 +362,19 @@ def move_item_to_sprint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(BacklogItem).filter(
-        BacklogItem.id == item_id,
-        BacklogItem.owner_id == current_user.id,
-    ).first()
+    item = db.query(BacklogItem).filter(BacklogItem.id == item_id).first()
     if not item:
         raise HTTPException(404, "Item not found")
-
-    if data.sprint_id is not None:
-        sprint = _get_owned_sprint(db, data.sprint_id, current_user, status_code=400)
-        if item.team_id is not None and sprint.team_id is not None and item.team_id != sprint.team_id:
-            raise HTTPException(400, "Sprint belongs to a different team")
+    if item.team_id is None:
+        if item.owner_id != current_user.id:
+            raise HTTPException(404, "Item not found")
+        _validate_sprint_for_team(db, data.sprint_id, None, current_user)
+    else:
+        assert_team_owner(db, item.team_id, current_user)
+        _validate_sprint_for_team(db, data.sprint_id, item.team_id, current_user)
 
     item.sprint_id = data.sprint_id
-    item.status    = "backlog" if data.sprint_id is None else "todo"
+    item.status = "backlog" if data.sprint_id is None else "todo"
     db.commit()
     db.refresh(item)
     return item
@@ -273,12 +386,14 @@ def delete_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(BacklogItem).filter(
-        BacklogItem.id == item_id,
-        BacklogItem.owner_id == current_user.id,
-    ).first()
+    item = db.query(BacklogItem).filter(BacklogItem.id == item_id).first()
     if not item:
         raise HTTPException(404, "Item not found")
+    if item.team_id is None:
+        if item.owner_id != current_user.id:
+            raise HTTPException(404, "Item not found")
+    else:
+        assert_team_owner(db, item.team_id, current_user)
     db.delete(item)
     db.commit()
 
@@ -286,52 +401,53 @@ def delete_item(
 # ── calendar ──────────────────────────────────────────────────────────────
 @router.get("/calendar")
 def get_calendar_events(
-    year:  int,
+    year: int,
     month: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    from datetime import date as dt
-    import calendar as cal
-
     first_day = dt(year, month, 1)
-    last_day  = dt(year, month, cal.monthrange(year, month)[1])
+    last_day = dt(year, month, cal.monthrange(year, month)[1])
+    team_ids = team_ids_for_user(db, current_user.id)
 
-    # Sprints que se superponen con este mes
-    sprints = db.query(Sprint).filter(
-        Sprint.owner_id == current_user.id,
+    sprint_q = db.query(Sprint).filter(
         Sprint.start_date <= last_day,
-        Sprint.end_date   >= first_day,
-    ).all()
+        Sprint.end_date >= first_day,
+    )
+    if team_ids:
+        sprint_q = sprint_q.filter(or_(Sprint.owner_id == current_user.id, Sprint.team_id.in_(team_ids)))
+    else:
+        sprint_q = sprint_q.filter(Sprint.owner_id == current_user.id)
+    sprints = sprint_q.all()
 
     sprint_events = [
         {
-            "id":    f"sprint-{s.id}",
-            "type":  "sprint",
+            "id": f"sprint-{s.id}",
+            "type": "sprint",
             "title": s.name,
             "start": str(s.start_date),
-            "end":   str(s.end_date),
+            "end": str(s.end_date),
             "status": s.status,
-            "goal":  s.goal,
+            "goal": s.goal,
         }
         for s in sprints if s.start_date and s.end_date
     ]
 
     task_events = []
     try:
-        from app.models.task import Task
-        tasks = db.query(Task).filter(
-            Task.owner_id == current_user.id,
-            Task.due_date >= first_day,
-            Task.due_date <= last_day,
-        ).all()
+        task_q = db.query(Task).filter(Task.due_date >= first_day, Task.due_date <= last_day)
+        if team_ids:
+            task_q = task_q.filter(or_(Task.owner_id == current_user.id, Task.team_id.in_(team_ids)))
+        else:
+            task_q = task_q.filter(Task.owner_id == current_user.id)
+        tasks = task_q.all()
         task_events = [
             {
-                "id":       f"task-{t.id}",
-                "type":     "task",
-                "title":    t.title,
-                "date":     str(t.due_date),
-                "status":   t.status,
+                "id": f"task-{t.id}",
+                "type": "task",
+                "title": t.title,
+                "date": str(t.due_date),
+                "status": t.status,
                 "priority": t.priority,
             }
             for t in tasks
@@ -341,26 +457,23 @@ def get_calendar_events(
 
     backlog_events = []
     for s in sprints:
-        items = db.query(BacklogItem).filter(
-            BacklogItem.sprint_id == s.id,
-            BacklogItem.owner_id == current_user.id,
-        ).all()
-        for item in items:
+        item_q = db.query(BacklogItem).filter(BacklogItem.sprint_id == s.id)
+        if s.team_id is None:
+            item_q = item_q.filter(BacklogItem.owner_id == current_user.id)
+        else:
+            item_q = item_q.filter(BacklogItem.team_id == s.team_id)
+        for item in item_q.all():
             backlog_events.append({
-                "id":           f"backlog-{item.id}",
-                "type":         "backlog_item",
-                "title":        item.title,
-                "date":         str(s.end_date) if s.end_date else None,
-                "sprint_id":    s.id,
-                "sprint_name":  s.name,
-                "priority":     item.priority,
-                "item_type":    item.item_type,
+                "id": f"backlog-{item.id}",
+                "type": "backlog_item",
+                "title": item.title,
+                "date": str(s.end_date) if s.end_date else None,
+                "sprint_id": s.id,
+                "sprint_name": s.name,
+                "priority": item.priority,
+                "item_type": item.item_type,
                 "story_points": item.story_points,
-                "status":       item.status,
+                "status": item.status,
             })
 
-    return {
-        "year":   year,
-        "month":  month,
-        "events": sprint_events + task_events + backlog_events,
-    }
+    return {"year": year, "month": month, "events": sprint_events + task_events + backlog_events}

@@ -20,10 +20,18 @@ APP_URL = os.getenv(
 def send_email(
     to_email: str,
     subject: str,
-    html: str
+    html: str,
+    result: dict | None = None
 ) -> bool:
+    """Envía por Brevo y devuelve True solo si el proveedor aceptó el mensaje.
+
+    `result`, si se pasa, recibe un código de error seguro (`not_configured`,
+    `rejected`, `network_error`) sin exponer claves ni cuerpos de respuesta.
+    """
     if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
         logger.warning("Brevo no configurado; no se envió el email")
+        if result is not None:
+            result["error"] = "not_configured"
         return False
 
     try:
@@ -52,14 +60,20 @@ def send_email(
 
         if response.status_code in [200, 201]:
             logger.info("Email enviado por Brevo")
+            if result is not None:
+                result["error"] = None
             return True
 
         # No registrar el cuerpo de respuesta: puede contener datos sensibles.
         logger.warning("Brevo rechazó el envío con status %s", response.status_code)
+        if result is not None:
+            result["error"] = "rejected"
         return False
 
     except Exception:
         logger.warning("No se pudo enviar el email por un error de red/servicio")
+        if result is not None:
+            result["error"] = "network_error"
         return False
 
 
@@ -67,7 +81,8 @@ def send_team_invite_email(
     to_email: str,
     team_name: str,
     invite_token: str,
-    inviter_name: str
+    inviter_name: str,
+    result: dict | None = None
 ) -> bool:
 
     accept_url = (
@@ -123,7 +138,8 @@ def send_team_invite_email(
     return send_email(
         to_email=to_email,
         subject=f"Invitation to join {team_name} on TaskFlow",
-        html=html
+        html=html,
+        result=result
     )
 
 

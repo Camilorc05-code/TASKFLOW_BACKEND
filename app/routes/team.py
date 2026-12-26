@@ -193,16 +193,23 @@ def invite_member(
     db.add(invite)
     db.commit()
 
-    email_sent = send_team_invite_email(
+    email_result = {}
+    email_sent = bool(send_team_invite_email(
         to_email=email,
         team_name=team.name,
         invite_token=token,
         inviter_name=current_user.username,
-    )
+        result=email_result,
+    ))
 
     return {
-        "message": f"Invitation sent to {email}",
+        "message": (
+            f"Invitation sent to {email}" if email_sent
+            else f"Invitation created for {email}, but the email could not be sent"
+        ),
         "email_sent": email_sent,
+        "email_error": None if email_sent else email_result.get("error", "send_failed"),
+        "invitation_created": True,
         "needs_register": existing_user is None,
         "team_name": team.name,
     }

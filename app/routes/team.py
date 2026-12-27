@@ -9,6 +9,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
+from app.auth.hash import hash_password
+from app.auth.jwt_handler import create_access_token
 from app.auth.permissions import assert_team_member, assert_team_owner, get_team
 from app.auth.rate_limit import check_rate_limits, invite_checks
 from app.auth.token_hash import (
@@ -23,6 +25,7 @@ from app.models.task import Task
 from app.models.team_member import Team, TeamInvite, TeamMember, TeamProject
 from app.models.user import User
 from app.schemas.team import (
+    InviteRegistrationRequest,
     TeamCreate,
     TeamInviteOut,
     TeamInviteRequest,
@@ -253,6 +256,117 @@ def _invite_is_expired(invite: TeamInvite) -> bool:
     if not invite.created_at:
         return True
     return (utcnow() - invite.created_at) > timedelta(hours=INVITE_TOKEN_EXPIRE_HOURS)
+
+
+def _lookup_pending_invite(db: Session, token: str):
+    """Valida token, estado y expiración exclusivamente en el backend."""
+    invite = db.query(TeamInvite).filter(
+        token_lookup_filter(TeamInvite, token)
+    ).first()
+    if not invite or not stored_token_matches(token, invite.token_hash, invite.token):
+        return None, "Invalid invite token"
+    if invite.accepted == 1:
+        return None, "This invite has already been used"
+    if invite.accepted == 2:
+        return None, "This invite has been revoked"
+    if _invite_is_expired(invite):
+        return None, "This invite has expired"
+    return invite, None
+
+
+@router.get("/invites/preview", status_code=200)
+def invite_preview(token: str, db: Session = Depends(get_db)):
+    """Datos mínimos para mostrar el formulario correcto sin exponer el token."""
+    invite, error = _lookup_pending_invite(db, token)
+    if error:
+        raise HTTPException(400, error)
+
+    team = db.query(Team).filter(Team.id == invite.team_id).first()
+    email = (invite.email or "").strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == email).first()
+    return {
+        "email": invite.email,
+        "team_name": team.name if team else None,
+        "status": "needs_login" if user else "needs_registration",
+    }
+
+
+@router.post("/invites/accept-registration", status_code=200)
+def accept_invite_registration(
+    data: InviteRegistrationRequest,
+    db: Session = Depends(get_db),
+):
+    """Crea la cuenta del invitado y la incorpora al equipo en una transacción.
+
+    El correo se toma únicamente de la invitación almacenada; el cliente no
+    puede elegirlo ni alterarlo.
+    """
+    invite, error = _lookup_pending_invite(db, data.token)
+    if error:
+        raise HTTPException(400, error)
+
+    email = (invite.email or "").strip().lower()
+    username = data.username.strip()
+    team = db.query(Team).filter(Team.id == invite.team_id).first()
+    if not team:
+        raise HTTPException(400, "The team for this invitation no longer exists")
+
+    if db.query(User).filter(func.lower(User.email) == email).first():
+        raise HTTPException(
+            409,
+            "An account already exists for this email. Sign in to accept the invitation.",
+        )
+    if db.query(User).filter(func.lower(User.username) == username.lower()).first():
+        raise HTTPException(409, "Username already taken")
+
+    try:
+        # Bloqueo de fila + UPDATE condicional: evita aceptaciones simultáneas.
+        # Cualquier fallo revierte también el reclamo del token.
+        if claim_single_use_token(db, TeamInvite, data.token, "accepted") is None:
+            raise HTTPException(400, "Invalid, expired, or already used invite token")
+
+        user = User(
+            username=username,
+            email=email,
+            password=hash_password(data.password),
+        )
+        db.add(user)
+        db.flush()
+
+        existing = db.query(TeamMember).filter(
+            TeamMember.team_id == invite.team_id,
+            TeamMember.user_id == user.id,
+        ).first()
+        if not existing:
+            db.add(TeamMember(team_id=invite.team_id, user_id=user.id, role="member"))
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        if db.query(User).filter(func.lower(User.email) == email).first():
+            raise HTTPException(
+                409,
+                "An account already exists for this email. Sign in to accept the invitation.",
+            )
+        if db.query(User).filter(func.lower(User.username) == username.lower()).first():
+            raise HTTPException(409, "Username already taken")
+        raise HTTPException(400, "Could not complete registration for this invitation")
+
+    access_token = create_access_token(
+        data={"sub": user.email, "uid": user.id},
+        token_version=user.token_version or 0,
+    )
+    return {
+        "message": f"You have joined {team.name}!",
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {"id": user.id, "username": user.username, "email": user.email},
+        "team_id": team.id,
+        "team_name": team.name,
+    }
 
 
 @router.post("/invites/accept", status_code=200)
